@@ -112,7 +112,7 @@ async function api(path, options = {}) {
 async function fetchCandles(coin) {
   const pair = coin === "BTC" ? "XBTUSD" : `${coin}USD`;
   const url = `https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=15`;
-  const res = await fetch(url, { headers: { "User-Agent": "meridian-current-desk/1.0", Connection: "close" }, signal: AbortSignal.timeout(20_000) });
+  const res = await fetch(url, { headers: { "User-Agent": "meridian-current-desk/1.0", Connection: "close" }, signal: AbortSignal.timeout(10_000) });
   if (!res.ok) throw new Error(`kraken ${coin} HTTP ${res.status}`);
   const body = await res.json();
   if (body.error?.length) throw new Error(`kraken ${coin}: ${body.error.join(",")}`);
@@ -223,10 +223,13 @@ async function runCycle(state) {
 
   const coins = await availablePerpCoins(state);
   const signals = {};
-  for (const coin of coins) {
-    try { const s = signalFromCandles(await fetchCandles(coin)); if (s) signals[coin] = s; }
-    catch (err) { decisions.push(`${coin} candle error: ${err.message}`); }
-  }
+  // Parallel candle fetch: sequential fetches let one slow Kraken response
+  // stall the whole cycle past its poll interval.
+  const fetched = await Promise.allSettled(coins.map(async (coin) => [coin, signalFromCandles(await fetchCandles(coin))]));
+  fetched.forEach((result, i) => {
+    if (result.status === "fulfilled" && result.value[1]) signals[result.value[0]] = result.value[1];
+    else if (result.status === "rejected") decisions.push(`${coins[i]} candle error: ${result.reason.message}`);
+  });
   if (Object.keys(signals).length === 0) throw new Error("no candle data for any coin");
 
   const posByCoin = Object.fromEntries(positions.map((p) => [p.coin, p]));
