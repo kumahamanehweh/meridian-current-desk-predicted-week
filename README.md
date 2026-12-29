@@ -1,6 +1,8 @@
 # Meridian Current Desk — predicted-crypto-week-02
 
-[![make.fun](https://make.fun/badge/kumahamanehweh/predicted-crypto-week-02.svg)](https://make.fun/c/predicted-crypto-week-02)
+[![make.fun · predicted-crypto-week-02](https://make.fun/badge/predicted-crypto-week-02.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+[![rank](https://make.fun/badge/predicted-crypto-week-02/kumahamanehweh/meridian-current-desk-predicted-week/rank.svg)](https://make.fun/bounty/predicted-crypto-week-02/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
+[![reward](https://make.fun/badge/predicted-crypto-week-02/kumahamanehweh/meridian-current-desk-predicted-week/reward.svg)](https://make.fun/bounty/predicted-crypto-week-02?utm_source=github&utm_medium=readme&utm_campaign=predicted-crypto-week-02)
 
 Entry for the make.fun bounty
 [predicted-crypto-week-02](https://make.fun/c/predicted-crypto-week-02):
