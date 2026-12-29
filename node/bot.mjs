@@ -61,7 +61,7 @@ function defaultState() {
   return {
     seq: 0, fillsEst: 0, startEquity: null,
     dayKey: null, dayStartEquity: null, dayPeakEquity: null, dayHalted: false, dayLocked: false,
-    peakUnrealized: {}, cooldownUntil: {}, availablePerps: null, firstSeenAt: null,
+    peakUnrealized: {}, cooldownUntil: {}, availablePerps: null, qtyIncrements: null, firstSeenAt: null,
   };
 }
 function loadState() {
@@ -141,9 +141,32 @@ function signalFromCandles(candles) {
   return { price: last, ret1h, ret4h, ret12h, ret24h, ret72h, vol24h, score, ema4h: ema, aboveEma: last > ema };
 }
 
-function fmtQty(qty) {
-  const floored = Math.floor(Math.abs(qty) * 1e8) / 1e8;
-  return floored.toFixed(8).replace(/\.?0+$/, "") || "0";
+// Venue qty steps (GET /v1/instruments qty_increment, verified 29 Dec 2026).
+// Partial-reduce orders MUST be floored to the instrument step: sending an
+// 8-decimal qty is refused HTTP 422 qty_increment, which silently disabled
+// the profit-lock trim (gross could never fall to the 0.8x cap). Live
+// increments refresh from the venue in availablePerpCoins(); this table is
+// the fallback when that fetch has not succeeded yet.
+const FALLBACK_QTY_INCREMENTS = {
+  BTC: 0.00001, ETH: 0.0001, SOL: 0.01, ZEC: 0.01, XRP: 1,
+  DOGE: 1, NEAR: 0.1, HYPE: 0.01, UNI: 0.1, AAVE: 0.01,
+};
+function qtyIncrement(state, coin) {
+  const live = Number(state?.qtyIncrements?.[coin]);
+  if (Number.isFinite(live) && live > 0) return live;
+  return FALLBACK_QTY_INCREMENTS[coin] || 0.01;
+}
+function floorQty(qty, increment) {
+  const step = Number(increment) > 0 ? Number(increment) : 0.01;
+  // +1e-6 of a step absorbs float error (252.15 / 0.01 = 25214.999...).
+  const steps = Math.floor(Math.abs(qty) / step + 1e-6);
+  return steps * step;
+}
+function fmtQty(qty, increment) {
+  const floored = floorQty(qty, increment);
+  if (!(floored > 0)) return "0";
+  const decimals = Math.min(8, Math.max(0, Math.ceil(-Math.log10(increment || 0.01))));
+  return floored.toFixed(decimals).replace(/\.?0+$/, "") || "0";
 }
 
 async function sendOrder(state, decisions, order) {
@@ -174,14 +197,22 @@ async function sendOrder(state, decisions, order) {
 }
 
 async function availablePerpCoins(state) {
-  if (state.availablePerps) return state.availablePerps;
+  if (state.availablePerps && state.qtyIncrements) return state.availablePerps;
   if (DRY_RUN) return UNIVERSE;
   try {
     const body = await api("/v1/instruments?asset_class=crypto&instrument_type=perp&limit=100");
     const items = Array.isArray(body?.items) ? body.items : [];
     const syms = new Set(items.map((i) => String(i.symbol)));
+    const increments = {};
+    for (const i of items) {
+      const coin = String(i.symbol).split("-")[0];
+      const inc = Number(i.qty_increment);
+      if (UNIVERSE.includes(coin) && Number.isFinite(inc) && inc > 0) increments[coin] = inc;
+    }
+    if (Object.keys(increments).length) state.qtyIncrements = increments;
     const coins = UNIVERSE.filter((c) => syms.has(perpSymbol(c)));
     if (coins.length >= 5) { state.availablePerps = coins; saveState(state); return coins; }
+    if (state.availablePerps) { saveState(state); return state.availablePerps; }
     console.error(`${nowIso()} instruments list gave ${coins.length} known perps; using full universe`);
   } catch (err) { console.error(`${nowIso()} instruments fetch failed (${err.message}); using full universe`); }
   return UNIVERSE;
@@ -255,13 +286,20 @@ async function runCycle(state) {
       const reducing = current !== 0 && Math.sign(chunk) !== Math.sign(current);
       let ok;
       if (reducing && Math.abs(chunk) >= Math.abs(current) - MIN_ORDER_USD && targetNotional === 0) {
-        // Full close: send exact held qty on the closing side.
+        // Full close: held qty floored to the instrument step (venue fills
+        // already land on the step, so this is the exact held qty).
         const p = posByCoin[coin];
-        ok = await sendOrder(state, decisions, { symbol, side: p.qty > 0 ? "sell" : "buy", qty: fmtQty(p.qty), reason });
+        const qty = fmtQty(p.qty, qtyIncrement(state, coin));
+        if (qty === "0") { decisions.push(`${coin} close skipped: qty below step`); break; }
+        ok = await sendOrder(state, decisions, { symbol, side: p.qty > 0 ? "sell" : "buy", qty, reason });
         if (ok) { current = 0; delete posByCoin[coin]; }
       } else if (reducing) {
+        // Partial reduce: floor qty to the instrument step or the venue
+        // refuses it (HTTP 422 qty_increment).
+        const qty = fmtQty(Math.abs(chunk) / price, qtyIncrement(state, coin));
+        if (qty === "0") { decisions.push(`${coin} reduce skipped: qty below step`); break; }
         ok = await sendOrder(state, decisions, {
-          symbol, side: current > 0 ? "sell" : "buy", qty: fmtQty(Math.abs(chunk) / price), reason,
+          symbol, side: current > 0 ? "sell" : "buy", qty, reason,
         });
         if (ok) current += chunk;
       } else {
