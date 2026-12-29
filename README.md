@@ -9,10 +9,11 @@ scored by MPPM (gamma = 10) over UTC calendar-day splits.
 
 ## Strategy
 
-- **Universe**: 24 liquid coins traded as `<BASE>-PERP.HYPERLIQUID`
-  perpetuals on predicted.gg (long or short, `asset_class: "crypto"`).
-  At startup the bot checks the venue instrument list and trades only
-  perps that actually exist.
+- **Universe**: the ten perpetuals predicted.gg actually lists
+  (BTC, ETH, SOL, ZEC, XRP, DOGE, NEAR, HYPE, UNI, AAVE as
+  `<BASE>-PERP.HYPERLIQUID`, long or short, `asset_class: "crypto"`).
+  At startup the bot re-checks the venue instrument list and trades only
+  perps that exist.
 - **Signal**: volatility-normalised momentum from Kraken 15-minute candles
   (4h / 12h / 24h / 72h returns, recent horizons weighted most, divided by
   24h realised volatility). Slow horizons only — hourly rotation churned

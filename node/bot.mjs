@@ -22,7 +22,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const UNIVERSE = ["BTC", "ETH", "SOL", "ZEC", "XRP", "DOGE", "ADA", "LINK", "AVAX", "LTC", "BCH", "DOT", "NEAR", "SUI", "HYPE", "UNI", "AAVE", "ARB", "OP", "INJ", "TIA", "ENA", "ONDO", "WIF"];
+// The venue lists exactly ten Hyperliquid perps (verified against
+// GET /v1/instruments?asset_class=crypto&instrument_type=perp).
+const UNIVERSE = ["BTC", "ETH", "SOL", "ZEC", "XRP", "DOGE", "NEAR", "HYPE", "UNI", "AAVE"];
 const DRY_RUN = process.env.DRY_RUN === "1";
 const ONCE = process.env.ONCE === "1";
 const API_BASE = (process.env.PREDICTED_API_URL || process.env.CT_API_URL || "https://api.predicted.gg").replace(/\/+$/, "");
@@ -175,7 +177,7 @@ async function availablePerpCoins(state) {
   if (state.availablePerps) return state.availablePerps;
   if (DRY_RUN) return UNIVERSE;
   try {
-    const body = await api("/v1/instruments?asset_class=crypto&limit=500");
+    const body = await api("/v1/instruments?asset_class=crypto&instrument_type=perp&limit=100");
     const items = Array.isArray(body?.items) ? body.items : [];
     const syms = new Set(items.map((i) => String(i.symbol)));
     const coins = UNIVERSE.filter((c) => syms.has(perpSymbol(c)));
