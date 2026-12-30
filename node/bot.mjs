@@ -169,6 +169,62 @@ function fmtQty(qty, increment) {
   return floored.toFixed(decimals).replace(/\.?0+$/, "") || "0";
 }
 
+// Plan the qty chunks that close a held position exactly: every chunk is
+// floored to the instrument step and capped at CHUNK_FRAC of equity, and
+// the final chunk is the exact remaining qty — never the qty held when the
+// cycle started. Sending the cycle-start qty as the last chunk (the old
+// adjust()) overshot by everything the earlier chunks had closed: the
+// order either breached the venue 25% size cap or flipped the position
+// (30 Dec flatten turned AAVE -1.44x into +0.18x and left a "halted" bot
+// holding 0.64x long). Returns absolute qty strings, sign applied by caller.
+export function planCloseChunks({ qty, price, equity, increment }) {
+  const chunks = [];
+  let remaining = Math.abs(qty);
+  const maxChunkQty = (CHUNK_FRAC * equity) / price;
+  let guard = 0;
+  while (remaining > 0 && guard++ < 50) {
+    if (remaining <= maxChunkQty) {
+      const last = fmtQty(remaining, increment);
+      if (last !== "0") chunks.push(last);
+      break;
+    }
+    const chunk = fmtQty(maxChunkQty, increment);
+    if (chunk === "0") break;
+    chunks.push(chunk);
+    remaining -= Number(chunk);
+  }
+  return chunks;
+}
+
+// Enforce the hard gross cap over the WHOLE book, non-target hysteresis
+// positions included. Hysteresis alone let rotated-out coins pile up beside
+// the top-3 targets until gross hit 4.95x (design 2.2-3.2x) and one adverse
+// move triggered the day stop. Weakest non-target positions are trimmed
+// first; targets are scaled down only if trimming them is not enough.
+// held: [{coin, notional (signed), scoreAbs|null}], targets: {coin: signed}.
+export function planGrossCap({ held, targets, capFrac, equity }) {
+  const nonTarget = held.filter((h) => !(h.coin in targets) && h.notional !== 0);
+  const targetGross = Object.values(targets).reduce((a, t) => a + Math.abs(t), 0);
+  let excess = nonTarget.reduce((a, h) => a + Math.abs(h.notional), 0) + targetGross - capFrac * equity;
+  const trims = [];
+  if (excess > 0) {
+    const weakestFirst = [...nonTarget].sort((a, b) => (a.scoreAbs ?? -1) - (b.scoreAbs ?? -1));
+    for (const h of weakestFirst) {
+      if (excess <= 0) break;
+      const trim = Math.min(Math.abs(h.notional), excess);
+      trims.push({ coin: h.coin, target: Math.sign(h.notional) * (Math.abs(h.notional) - trim), trim });
+      excess -= trim;
+    }
+  }
+  let scaled = targets;
+  if (excess > 0 && targetGross > 0) {
+    const factor = Math.max(0, (targetGross - excess) / targetGross);
+    scaled = Object.fromEntries(Object.entries(targets).map(([c, t]) => [c, t * factor]));
+  }
+  return { trims, targets: scaled };
+}
+export { floorQty, fmtQty };
+
 async function sendOrder(state, decisions, order) {
   state.seq += 1;
   const clientOrderId = `mf1.${COMMIT8}.${state.seq}`;
@@ -272,48 +328,84 @@ async function runCycle(state) {
   };
 
   const ordered = new Set();
+  // Keep posByCoin in step with what adjust() believes it now holds, so the
+  // gross-cap math and the log summary see entries and closes from this
+  // cycle, not only the positions fetched at its start.
+  const syncPosition = (coin, currentNotional, price) => {
+    if (Math.abs(currentNotional) < 1) { delete posByCoin[coin]; return; }
+    const qty = currentNotional / price;
+    if (posByCoin[coin]) {
+      posByCoin[coin].qty = qty;
+      posByCoin[coin].marketValue = currentNotional;
+    } else {
+      posByCoin[coin] = {
+        symbol: perpSymbol(coin), coin, qty, qtyStr: String(qty),
+        mark: price, avgCost: price, marketValue: currentNotional,
+      };
+    }
+  };
   // Move a coin's signed notional toward target in <=24%-of-equity chunks.
+  // Remaining qty is tracked as orders go out: a close sends the exact
+  // remainder after earlier chunks, never the cycle-start qty (that
+  // overshoot flipped flattened positions to the other side).
   const adjust = async (coin, targetNotional, reason) => {
     const symbol = perpSymbol(coin);
     const price = signals[coin]?.price || posByCoin[coin]?.mark || 0;
     if (!price) return false;
     let current = notionalOf(coin);
-    let delta = targetNotional - current;
+    // Exact held qty while every order this call is a qty order; a notional
+    // entry's filled qty is unknown (volume-cap partial fills), so after
+    // one the remainder is only an estimate from notional.
+    let remainingQty = posByCoin[coin]?.qty ?? 0;
+    let qtyExact = Boolean(posByCoin[coin]);
     let moved = false;
+    if (targetNotional === 0 && current !== 0 && qtyExact) {
+      const side = remainingQty > 0 ? "sell" : "buy";
+      const chunks = planCloseChunks({
+        qty: remainingQty, price, equity, increment: qtyIncrement(state, coin),
+      });
+      if (!chunks.length) decisions.push(`${coin} close skipped: qty below step`);
+      for (const qty of chunks) {
+        const ok = await sendOrder(state, decisions, { symbol, side, qty, reason });
+        if (!ok) break;
+        moved = true;
+        remainingQty -= Math.sign(remainingQty) * Number(qty);
+        current = remainingQty * price;
+      }
+      if (moved) { syncPosition(coin, current, price); ordered.add(coin); }
+      return moved;
+    }
+    let delta = targetNotional - current;
     let guard = 0;
     while (Math.abs(delta) >= MIN_ORDER_USD && guard++ < 20) {
       const chunk = Math.sign(delta) * Math.min(Math.abs(delta), CHUNK_FRAC * equity);
       const reducing = current !== 0 && Math.sign(chunk) !== Math.sign(current);
       let ok;
-      if (reducing && Math.abs(chunk) >= Math.abs(current) - MIN_ORDER_USD && targetNotional === 0) {
-        // Full close: held qty floored to the instrument step (venue fills
-        // already land on the step, so this is the exact held qty).
-        const p = posByCoin[coin];
-        const qty = fmtQty(p.qty, qtyIncrement(state, coin));
-        if (qty === "0") { decisions.push(`${coin} close skipped: qty below step`); break; }
-        ok = await sendOrder(state, decisions, { symbol, side: p.qty > 0 ? "sell" : "buy", qty, reason });
-        if (ok) { current = 0; delete posByCoin[coin]; }
-      } else if (reducing) {
+      if (reducing) {
         // Partial reduce: floor qty to the instrument step or the venue
-        // refuses it (HTTP 422 qty_increment).
-        const qty = fmtQty(Math.abs(chunk) / price, qtyIncrement(state, coin));
+        // refuses it (HTTP 422 qty_increment), and never send more than
+        // the remaining held qty.
+        const wantQty = Math.min(Math.abs(chunk) / price, Math.abs(remainingQty));
+        const qty = fmtQty(wantQty, qtyIncrement(state, coin));
         if (qty === "0") { decisions.push(`${coin} reduce skipped: qty below step`); break; }
         ok = await sendOrder(state, decisions, {
           symbol, side: current > 0 ? "sell" : "buy", qty, reason,
         });
-        if (ok) current += chunk;
+        if (ok) {
+          remainingQty -= Math.sign(remainingQty) * Number(qty);
+          current = remainingQty * price;
+        }
       } else {
         ok = await sendOrder(state, decisions, {
           symbol, side: chunk > 0 ? "buy" : "sell", notional: Math.abs(chunk), reason,
         });
-        if (ok) current += chunk;
+        if (ok) { current += chunk; remainingQty = current / price; qtyExact = false; }
       }
       if (!ok) break;
       moved = true;
       delta = targetNotional - current;
-      if (targetNotional === 0 && current === 0) break;
     }
-    if (moved) ordered.add(coin);
+    if (moved) { syncPosition(coin, current, price); ordered.add(coin); }
     return moved;
   };
   const flattenAll = async (reason) => {
@@ -339,6 +431,11 @@ async function runCycle(state) {
              (state.dayPeakEquity - equity) / state.dayStartEquity >= DAY_TRAIL_FRAC) {
     await flattenAll("day trailing lock: gave back 1.2% from day peak after +3%");
     state.dayHalted = true;
+  } else if (state.dayHalted && Object.keys(posByCoin).length) {
+    // A halted day holds nothing: keep flattening any residual (partial
+    // fills, an overshoot flip) every cycle until truly flat, instead of
+    // sitting on it unguarded until the UTC day rolls over.
+    await flattenAll("halted: flatten residual to flat");
   }
 
   // --- Per-position exits: stop and trailing, on venue mark vs avg cost. ---
@@ -394,10 +491,27 @@ async function runCycle(state) {
         }
       }
     }
-    for (const [coin, target] of Object.entries(targets)) {
+    // Hard gross cap over the whole book: hysteresis positions count
+    // against the same budget as the targets. Trim the weakest non-target
+    // holdings first, then scale targets if that is still not enough.
+    const capFrac = state.dayLocked ? 0.8 : GROSS_MAX;
+    const held = Object.keys(posByCoin).map((coin) => ({
+      coin, notional: notionalOf(coin),
+      scoreAbs: signals[coin] ? Math.abs(signals[coin].score) : null,
+    }));
+    const grossBefore = held.reduce((a, h) => a + Math.abs(h.notional), 0) / equity;
+    const capped = planGrossCap({ held, targets, capFrac, equity });
+    for (const trim of capped.trims) {
+      await adjust(trim.coin, trim.target,
+        `gross cap ${capFrac.toFixed(1)}x: trim weakest non-target`);
+      if (!posByCoin[trim.coin]) delete state.peakUnrealized[trim.coin];
+    }
+    for (const [coin, target] of Object.entries(capped.targets)) {
       if (ordered.has(coin)) continue;
       const current = notionalOf(coin);
-      if (Math.abs(target - current) < REBALANCE_BAND * equity && current !== 0) continue;
+      // The rebalance band never blocks a reduce the gross cap requires.
+      const capReduce = grossBefore > capFrac && Math.abs(current) > Math.abs(target);
+      if (!capReduce && Math.abs(target - current) < REBALANCE_BAND * equity && current !== 0) continue;
       const s = signals[coin];
       await adjust(coin, target,
         `trend ${target > 0 ? "long" : "short"} ${(Math.abs(target) / equity).toFixed(2)}x score ${s.score.toFixed(2)} ret4h ${pct(s.ret4h)} ret24h ${pct(s.ret24h)} vol24h ${pct(s.vol24h)}`);
@@ -405,9 +519,10 @@ async function runCycle(state) {
   }
 
   saveState(state);
-  const grossNow = positions.reduce((a, p) => a + Math.abs(notionalOf(p.coin)), 0) / equity;
-  const posSummary = positions.length
-    ? positions.map((p) => `${p.coin} ${(notionalOf(p.coin) / equity).toFixed(2)}x`).join(", ")
+  const heldNow = Object.values(posByCoin);
+  const grossNow = heldNow.reduce((a, p) => a + Math.abs(notionalOf(p.coin)), 0) / equity;
+  const posSummary = heldNow.length
+    ? heldNow.map((p) => `${p.coin} ${(notionalOf(p.coin) / equity).toFixed(2)}x`).join(", ")
     : "flat";
   const top = Object.entries(signals).sort((a, b) => Math.abs(b[1].score) - Math.abs(a[1].score)).slice(0, 5)
     .map(([c, s]) => `${c} ${s.score.toFixed(2)}`).join(" | ");
@@ -416,7 +531,7 @@ async function runCycle(state) {
     `fillsEst ${state.fillsEst} halted ${state.dayHalted} locked ${state.dayLocked} ` +
     `positions [${posSummary}] top [${top}] decisions: ${decisions.length ? decisions.join("; ") : "hold"}`,
   );
-  return { equity, flat: positions.length === 0 };
+  return { equity, flat: heldNow.length === 0 };
 }
 
 async function main() {
@@ -432,4 +547,6 @@ async function main() {
   }
 }
 
-main();
+// Only run when executed directly, so unit tests can import the pure
+// planning helpers above without starting the live loop.
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) main();
